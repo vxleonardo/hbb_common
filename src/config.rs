@@ -57,6 +57,22 @@ lazy_static::lazy_static! {
     pub static ref ORG: RwLock<String> = RwLock::new("com.carriez".to_owned());
 }
 
+/// Default application name.
+///
+/// This is the root of every on-disk and on-wire identifier of the app:
+/// the configuration directory and file names, the log directory, the IPC
+/// paths, the URI scheme and the Windows service name all derive from
+/// `APP_NAME` (see `Config::path`, `Config::file_`, `Config::ipc_path` and
+/// `get_uri_prefix` on the client side).
+pub const APP_NAME_DEFAULT: &str = "VirtuxDesk";
+
+/// Application name used by builds before the Virtux Desk rebrand.
+///
+/// Kept only so the one-time configuration migration
+/// (`migrate_legacy_config_tree`) can still find the legacy configuration
+/// tree on machines that ran the old build. Nothing else should use it.
+pub const LEGACY_APP_NAME: &str = "RustDesk";
+
 type Size = (i32, i32, i32, i32);
 type KeyPair = (Vec<u8>, Vec<u8>);
 
@@ -68,7 +84,7 @@ lazy_static::lazy_static! {
     static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
     pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
-    pub static ref APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());
+    pub static ref APP_NAME: RwLock<String> = RwLock::new(APP_NAME_DEFAULT.to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
@@ -748,6 +764,116 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static LEGACY_CONFIG_MIGRATION: std::sync::Once = std::sync::Once::new();
+
+/// Configuration directory for an arbitrary application name.
+///
+/// This intentionally mirrors the desktop branch of `Config::path`: the
+/// legacy migration below has to resolve the configuration directories of
+/// both the current and the legacy app name without going through
+/// `Config::path` itself, because `Config::path` is what triggers the
+/// migration (calling it from inside the migration would recurse into
+/// `LEGACY_CONFIG_MIGRATION`).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn config_dir_for(app_name: &str) -> Option<PathBuf> {
+    #[cfg(not(target_os = "macos"))]
+    let org = "".to_owned();
+    #[cfg(target_os = "macos")]
+    let org = ORG.read().unwrap().clone();
+    // /var/root for root
+    directories_next::ProjectDirs::from("", &org, app_name)
+        .map(|project| patch(project.config_dir().to_path_buf()))
+}
+
+/// Map a legacy file name to its current one: only a leading legacy app
+/// name is swapped (`RustDesk.toml` -> `VirtuxDesk.toml`,
+/// `RustDesk2.toml` -> `VirtuxDesk2.toml`, `RustDesk_ab` ->
+/// `VirtuxDesk_ab`, ...). Anything else keeps its name (`peers/`,
+/// `icons/`, `<peer id>.toml`, ...).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn migrated_file_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let name = name.to_string_lossy();
+    match name.strip_prefix(LEGACY_APP_NAME) {
+        Some(rest) => format!("{}{}", APP_NAME_DEFAULT, rest).into(),
+        None => name.into_owned().into(),
+    }
+}
+
+/// Recursively copy the legacy configuration tree into the new one,
+/// renaming app-named files on the way (see `migrated_file_name`).
+/// Existing files in the target are never overwritten.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn copy_config_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(migrated_file_name(&entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            copy_config_tree(&src_path, &dst_path)?;
+        } else if !dst_path.exists() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// One-time migration of the configuration tree after the app rename
+/// ("RustDesk" -> "VirtuxDesk").
+///
+/// Without this, changing `APP_NAME` would make every existing install
+/// start from an empty configuration: new device ID, new permanent
+/// password, and the address book, groups and trusted devices gone.
+///
+/// On the first configuration access, if the new configuration directory
+/// does not exist yet and the legacy one does, the legacy tree is copied
+/// over (with the app-named files renamed, see `migrated_file_name`) and
+/// the app keeps using the new tree from then on. The legacy tree is left
+/// untouched, so downgrading or inspecting the old data stays possible.
+///
+/// The migration is best-effort: a failure is only logged, it must never
+/// block startup. It is a no-op when a custom client runs under a
+/// different app name (the signed `app-name` override), and on
+/// Android/iOS, where the configuration lives in app-private storage tied
+/// to the app identity itself. It runs at most once per process; across
+/// processes (UI and service) the "new directory must not exist"
+/// precondition keeps it idempotent. It must never call `Config::path`
+/// (see `config_dir_for`).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn migrate_legacy_config_tree() {
+    if APP_NAME.read().unwrap().as_str() != APP_NAME_DEFAULT {
+        return;
+    }
+    let new_dir = match config_dir_for(APP_NAME_DEFAULT) {
+        Some(dir) => dir,
+        None => return,
+    };
+    if new_dir.exists() {
+        return;
+    }
+    let legacy_dir = match config_dir_for(LEGACY_APP_NAME) {
+        Some(dir) => dir,
+        None => return,
+    };
+    if !legacy_dir.is_dir() {
+        return;
+    }
+    match copy_config_tree(&legacy_dir, &new_dir) {
+        Ok(()) => log::info!(
+            "Migrated legacy configuration from {} to {}",
+            legacy_dir.display(),
+            new_dir.display()
+        ),
+        Err(err) => log::error!(
+            "Failed to migrate legacy configuration from {} to {}: {}",
+            legacy_dir.display(),
+            new_dir.display(),
+            err
+        ),
+    }
+}
+
 impl Config {
     fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
         suffix: &str,
@@ -947,6 +1073,11 @@ impl Config {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            // First configuration access of the process: give the legacy
+            // ("RustDesk") configuration tree its one chance to be
+            // migrated before any path is resolved (see
+            // `migrate_legacy_config_tree`).
+            LEGACY_CONFIG_MIGRATION.call_once(migrate_legacy_config_tree);
             #[cfg(not(target_os = "macos"))]
             let org = "".to_owned();
             #[cfg(target_os = "macos")]
